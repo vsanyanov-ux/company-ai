@@ -15,6 +15,31 @@ export async function fetchSkills() {
   return data.skills || [];
 }
 
+export async function createSkill(payload) {
+  const { data } = await api.post('/skills', payload);
+  return data.skill;
+}
+
+export async function updateSkill(skillId, payload) {
+  const { data } = await api.put(`/skills/${encodeURIComponent(skillId)}`, payload);
+  return data.skill;
+}
+
+export async function deleteSkill(skillId) {
+  const { data } = await api.delete(`/skills/${encodeURIComponent(skillId)}`);
+  return data;
+}
+
+export async function draftSkillFromChat({ prompt, history, mode, maskAmounts }) {
+  const { data } = await api.post('/skills/draft', {
+    prompt,
+    history,
+    mode,
+    mask_amounts: maskAmounts,
+  });
+  return data;
+}
+
 export async function uploadFiles(files) {
   const form = new FormData();
   for (const f of files) {
