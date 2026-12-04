@@ -3,10 +3,13 @@
 backend/main.py — FastAPI-сервер Company AI («Одно окно»).
 """
 
+import logging
 import uuid
 from dataclasses import asdict
 from typing import Dict, List, Optional
 from urllib.parse import quote
+
+logger = logging.getLogger("company_ai")
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -95,8 +98,16 @@ async def get_skills():
 async def parse_files(files: List[UploadFile] = File(...)):
     results = []
     for f in files:
+        filename = f.filename or "document.txt"
         raw = await f.read()
-        doc = await run_in_threadpool(parse_uploaded_file, f.filename or "document.txt", raw)
+        try:
+            doc = await run_in_threadpool(parse_uploaded_file, filename, raw)
+        except Exception as exc:
+            logger.exception("Ошибка при разборе файла %s", filename)
+            raise HTTPException(
+                status_code=500,
+                detail=f"Не удалось обработать файл «{filename}»: {exc}",
+            )
         fid = str(uuid.uuid4())
         _FILE_STORE[fid] = doc
         scan = scan_pii_risks(doc.text)

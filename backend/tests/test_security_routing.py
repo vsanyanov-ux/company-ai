@@ -217,9 +217,41 @@ def test_parse_audio_uses_whisper_transcribe(monkeypatch):
             info = SimpleNamespace(language="ru", duration=30.0)
             return segs, info
 
-    monkeypatch.setattr(fp, "_get_whisper_model", lambda: _FakeWhisper())
+    monkeypatch.setattr(fp, "_get_whisper_model", lambda force_cpu=False: _FakeWhisper())
     doc = parse_uploaded_file("Meeting 30 sec.MP3", b"fake-mp3-bytes")
     assert doc.extension == ".mp3"
     assert "Аудио (ru, 00:30)" == doc.summary_info
     assert "[00:00 - 00:04] Добрый день, начинаем совещание." in doc.text
     assert "[00:04 - 00:09] Обсуждаем план на квартал." in doc.text
+
+
+def test_parse_audio_falls_back_to_cpu_on_cuda_transcribe_error(monkeypatch):
+    from types import SimpleNamespace
+    import ingestion.file_parser as fp
+
+    class _FailingCudaWhisper:
+        def transcribe(self, path, beam_size=5, vad_filter=True):
+            def _broken_gen():
+                raise RuntimeError("Library cublas64_12.dll is not found")
+                yield  # pragma: no cover
+
+            return _broken_gen(), SimpleNamespace(language="ru", duration=5.0)
+
+    class _CpuWhisper:
+        def transcribe(self, path, beam_size=5, vad_filter=True):
+            return [SimpleNamespace(start=0.0, end=2.0, text="Тест на CPU.")], SimpleNamespace(
+                language="ru", duration=2.0
+            )
+
+    monkeypatch.setattr(fp, "_WHISPER_DEVICE", "cuda")
+
+    def _fake_get_model(force_cpu: bool = False):
+        if force_cpu:
+            fp._WHISPER_DEVICE = "cpu"
+            return _CpuWhisper()
+        return _FailingCudaWhisper()
+
+    monkeypatch.setattr(fp, "_get_whisper_model", _fake_get_model)
+    doc = parse_uploaded_file("call.mp3", b"fake-mp3-bytes")
+    assert doc.summary_info == "Аудио (ru, 00:02)"
+    assert "[00:00 - 00:02] Тест на CPU." in doc.text

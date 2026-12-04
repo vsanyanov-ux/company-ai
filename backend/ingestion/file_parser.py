@@ -16,6 +16,7 @@ from core.config import settings
 
 AUDIO_EXTENSIONS = {".mp3", ".wav", ".ogg", ".m4a", ".flac", ".webm"}
 _WHISPER_MODEL = None
+_WHISPER_DEVICE = None
 
 
 @dataclass
@@ -137,17 +138,23 @@ def _parse_text(data: bytes) -> tuple[str, str]:
     return data.decode("utf-8", errors="replace"), "Текст (lossy utf-8)"
 
 
-def _get_whisper_model():
-    global _WHISPER_MODEL
-    if _WHISPER_MODEL is not None:
+def _get_whisper_model(force_cpu: bool = False):
+    global _WHISPER_MODEL, _WHISPER_DEVICE
+    if _WHISPER_MODEL is not None and not (force_cpu and _WHISPER_DEVICE != "cpu"):
         return _WHISPER_MODEL
 
     from faster_whisper import WhisperModel
 
-    try:
-        _WHISPER_MODEL = WhisperModel(settings.whisper_model, device="cuda", compute_type="float16")
-    except Exception:
-        _WHISPER_MODEL = WhisperModel(settings.whisper_model, device="cpu", compute_type="int8")
+    if not force_cpu:
+        try:
+            _WHISPER_MODEL = WhisperModel(settings.whisper_model, device="cuda", compute_type="float16")
+            _WHISPER_DEVICE = "cuda"
+            return _WHISPER_MODEL
+        except Exception:
+            pass
+
+    _WHISPER_MODEL = WhisperModel(settings.whisper_model, device="cpu", compute_type="int8")
+    _WHISPER_DEVICE = "cpu"
     return _WHISPER_MODEL
 
 
@@ -160,6 +167,20 @@ def _format_ts(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+def _transcribe_audio_file(tmp_path: str):
+    model = _get_whisper_model()
+    try:
+        segments, info = model.transcribe(tmp_path, beam_size=5, vad_filter=True)
+        return list(segments), info
+    except Exception:
+        if _WHISPER_DEVICE == "cpu":
+            raise
+        # Fallback на CPU, если CUDA/cuDNN упали на этапе транскрибации или нехватки VRAM
+        model = _get_whisper_model(force_cpu=True)
+        segments, info = model.transcribe(tmp_path, beam_size=5, vad_filter=True)
+        return list(segments), info
+
+
 def _parse_audio(data: bytes, ext: str) -> tuple[str, str]:
     tmp_path = None
     try:
@@ -167,8 +188,7 @@ def _parse_audio(data: bytes, ext: str) -> tuple[str, str]:
             tmp.write(data)
             tmp_path = tmp.name
 
-        model = _get_whisper_model()
-        segments, info = model.transcribe(tmp_path, beam_size=5, vad_filter=True)
+        segments, info = _transcribe_audio_file(tmp_path)
         lines: List[str] = []
         for seg in segments:
             text = seg.text.strip()
