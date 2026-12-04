@@ -36,6 +36,16 @@ class Settings:
     chunk_size: int = int(os.getenv("RAG_CHUNK_SIZE", "1200"))
     chunk_overlap: int = int(os.getenv("RAG_CHUNK_OVERLAP", "200"))
 
+    # Observability (Arize Phoenix / OpenTelemetry)
+    phoenix_enabled: bool = os.getenv("PHOENIX_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+    phoenix_collector_endpoint: str = os.getenv(
+        "PHOENIX_COLLECTOR_ENDPOINT",
+        "https://aida-platform.ru:6006/v1/traces",
+    ).strip()
+    phoenix_project_name: str = os.getenv("PHOENIX_PROJECT_NAME", "company-ai").strip()
+    phoenix_api_key: str = os.getenv("PHOENIX_API_KEY", "").strip()
+    phoenix_mask_pii: bool = os.getenv("PHOENIX_MASK_PII", "true").strip().lower() in ("1", "true", "yes", "on")
+
     # Папки данных
     skills_dir: Path = ROOT_DIR / "skills"
     uploads_dir: Path = ROOT_DIR / "backend" / "uploads"

@@ -255,3 +255,76 @@ def test_parse_audio_falls_back_to_cpu_on_cuda_transcribe_error(monkeypatch):
     doc = parse_uploaded_file("call.mp3", b"fake-mp3-bytes")
     assert doc.summary_info == "Аудио (ru, 00:02)"
     assert "[00:00 - 00:02] Тест на CPU." in doc.text
+
+
+def test_phoenix_sanitize_for_trace_respects_152fz():
+    from core.observability import sanitize_for_trace
+
+    red_text = sanitize_for_trace("ДСП. Паспорт 45 10 123456, Иванов Иван Иванович", scan_level="red")
+    assert red_text.startswith("[REDACTED:")
+    assert "123456" not in red_text
+    assert "Иванов" not in red_text
+
+    yellow_text = sanitize_for_trace(
+        "ООО «Вектор», ИНН 7709876543, Иванов Иван Иванович, тел +7 916 555-44-33",
+        scan_level="yellow",
+    )
+    assert "7709876543" not in yellow_text
+    assert "Иванов Иван Иванович" not in yellow_text
+    assert "555-44-33" not in yellow_text
+    assert "[INN_1]" in yellow_text
+
+
+def test_phoenix_init_observability_disabled(monkeypatch):
+    from types import SimpleNamespace
+    import core.observability as obs
+
+    monkeypatch.setattr(obs, "_INITIALIZED", False)
+    monkeypatch.setattr(
+        obs,
+        "settings",
+        SimpleNamespace(
+            phoenix_enabled=False,
+            phoenix_collector_endpoint="https://aida-platform.ru:6006/v1/traces",
+            phoenix_project_name="company-ai",
+            phoenix_api_key="",
+            phoenix_mask_pii=True,
+        ),
+    )
+    assert obs.init_observability(force=True) is False
+    status = obs.get_observability_status()
+    assert status["enabled"] is False
+    assert status["initialized"] is False
+    assert status["endpoint"] == "https://aida-platform.ru:6006/v1/traces"
+
+
+def test_phoenix_init_observability_registers_otel(monkeypatch):
+    from types import SimpleNamespace
+    import phoenix.otel
+    import core.observability as obs
+
+    captured = {}
+
+    def _fake_register(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(obs, "_INITIALIZED", False)
+    monkeypatch.setattr(phoenix.otel, "register", _fake_register)
+    monkeypatch.setattr(
+        obs,
+        "settings",
+        SimpleNamespace(
+            phoenix_enabled=True,
+            phoenix_collector_endpoint="https://aida-platform.ru:6006",
+            phoenix_project_name="project-3",
+            phoenix_api_key="secret-token",
+            phoenix_mask_pii=True,
+        ),
+    )
+    assert obs.init_observability(force=True) is True
+    assert captured["endpoint"] == "https://aida-platform.ru:6006/v1/traces"
+    assert captured["project_name"] == "project-3"
+    assert captured["protocol"] == "http/protobuf"
+    assert captured["batch"] is True
+    assert captured["api_key"] == "secret-token"

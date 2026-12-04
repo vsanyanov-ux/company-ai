@@ -5,6 +5,7 @@ backend/main.py — FastAPI-сервер Company AI («Одно окно»).
 
 import logging
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Dict, List, Optional
 from urllib.parse import quote
@@ -15,10 +16,18 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from openinference.semconv.trace import OpenInferenceSpanKindValues, SpanAttributes
 from pydantic import BaseModel, Field
 
 from core.config import settings
 from core.doctor import run_diagnostics
+from core.observability import (
+    get_tracer,
+    init_observability,
+    mark_span_error,
+    sanitize_for_trace,
+    shutdown_observability,
+)
 from core.pii_guard import PIIMaskingContext, scan_pii_risks
 from core.security_router import SecurityMode, SecurityRouter
 from core.skills_loader import get_skill_by_id, load_skills
@@ -26,7 +35,17 @@ from export.doc_exporter import export_to_docx, export_to_markdown, export_to_xl
 from ingestion.file_parser import ParsedDocument, parse_uploaded_file
 from ingestion.rag_engine import retrieve_relevant_chunks
 
-app = FastAPI(title=settings.app_name, version=settings.version)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_observability()
+    try:
+        yield
+    finally:
+        shutdown_observability()
+
+
+app = FastAPI(title=settings.app_name, version=settings.version, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -153,73 +172,123 @@ async def preview_mask(req: PreviewMaskRequest):
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
-    skill = get_skill_by_id(req.skill_id) if req.skill_id else None
-    system_prompt = (
-        skill.system_prompt
-        if skill
-        else (
-            "Ты — универсальный корпоративный ИИ-ассистент Company AI. "
-            "Отвечай точно, структурированно и на русском языке, опираясь на переданные документы."
+    tracer = get_tracer("company_ai.chat")
+    with tracer.start_as_current_span("company_ai.chat") as root_span:
+        root_span.set_attribute(
+            SpanAttributes.OPENINFERENCE_SPAN_KIND,
+            OpenInferenceSpanKindValues.CHAIN.value,
         )
-    )
+        root_span.set_attribute("company_ai.mode", req.mode.value)
+        root_span.set_attribute("company_ai.skill_id", req.skill_id or "default")
+        root_span.set_attribute("company_ai.file_count", len(req.file_ids))
 
-    files_text = _collect_files_text(req.file_ids)
-    full_files_scan = scan_pii_risks(files_text) if files_text else None
-    force_local_reasons = (
-        full_files_scan.reasons
-        if full_files_scan and full_files_scan.level == "red"
-        else None
-    )
-    rag_used = False
-    rag_info = ""
-
-    if files_text and len(files_text) > settings.max_direct_context_chars:
-        files_text, total_chunks, used_chunks = await retrieve_relevant_chunks(
-            query=req.prompt,
-            full_text=files_text,
-            top_k=10,
-            use_embeddings=True,
+        skill = get_skill_by_id(req.skill_id) if req.skill_id else None
+        system_prompt = (
+            skill.system_prompt
+            if skill
+            else (
+                "Ты — универсальный корпоративный ИИ-ассистент Company AI. "
+                "Отвечай точно, структурированно и на русском языке, опираясь на переданные документы."
+            )
         )
-        rag_used = True
-        rag_info = f"Использован гибридный RAG: отобрано {used_chunks} из {total_chunks} фрагментов."
 
-    try:
-        result = await _ROUTER.execute(
-            mode=req.mode,
-            system_prompt=system_prompt,
-            user_prompt=req.prompt,
-            context_text=files_text,
-            history=[m.model_dump() for m in req.history],
-            model_override=req.model_override,
-            mask_amounts=req.mask_amounts,
-            force_local_reasons=force_local_reasons,
+        files_text = _collect_files_text(req.file_ids)
+        full_files_scan = scan_pii_risks(files_text) if files_text else None
+        force_local_reasons = (
+            full_files_scan.reasons
+            if full_files_scan and full_files_scan.level == "red"
+            else None
         )
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc))
 
-    return {
-        "answer": result.response.text,
-        "provider": result.response.provider,
-        "model": result.response.model,
-        "effective_route": result.effective_route,
-        "requested_mode": result.requested_mode,
-        "route_reason": result.route_reason,
-        "scan": {
-            "level": result.scan_result.level,
-            "reasons": result.scan_result.reasons,
-            "total_findings": result.scan_result.total_findings,
-        },
-        "masked_count": len(result.masked_items),
-        "masked_items": result.masked_items,
-        "rag_used": rag_used,
-        "rag_info": rag_info,
-        "metrics": {
-            "input_tokens": result.response.input_tokens,
-            "output_tokens": result.response.output_tokens,
-            "latency_ms": result.response.latency_ms,
-            "cost_rub": result.response.cost_rub,
-        },
-    }
+        prompt_scan = scan_pii_risks(req.prompt)
+        input_scan_level = (
+            "red"
+            if (full_files_scan and full_files_scan.level == "red") or prompt_scan.level == "red"
+            else prompt_scan.level
+        )
+        root_span.set_attribute(
+            SpanAttributes.INPUT_VALUE,
+            sanitize_for_trace(req.prompt, scan_level=input_scan_level, mask_amounts=req.mask_amounts),
+        )
+
+        rag_used = False
+        rag_info = ""
+
+        if files_text and len(files_text) > settings.max_direct_context_chars:
+            with tracer.start_as_current_span("company_ai.rag_retrieve") as rag_span:
+                rag_span.set_attribute(
+                    SpanAttributes.OPENINFERENCE_SPAN_KIND,
+                    OpenInferenceSpanKindValues.RETRIEVER.value,
+                )
+                rag_span.set_attribute(
+                    SpanAttributes.INPUT_VALUE,
+                    sanitize_for_trace(req.prompt, scan_level=input_scan_level, mask_amounts=req.mask_amounts),
+                )
+                files_text, total_chunks, used_chunks = await retrieve_relevant_chunks(
+                    query=req.prompt,
+                    full_text=files_text,
+                    top_k=10,
+                    use_embeddings=True,
+                )
+                rag_used = True
+                rag_info = f"Использован гибридный RAG: отобрано {used_chunks} из {total_chunks} фрагментов."
+                rag_span.set_attribute("company_ai.rag_total_chunks", total_chunks)
+                rag_span.set_attribute("company_ai.rag_used_chunks", used_chunks)
+                rag_span.set_attribute("company_ai.rag_context_chars", len(files_text))
+
+        root_span.set_attribute("company_ai.rag_used", rag_used)
+
+        try:
+            result = await _ROUTER.execute(
+                mode=req.mode,
+                system_prompt=system_prompt,
+                user_prompt=req.prompt,
+                context_text=files_text,
+                history=[m.model_dump() for m in req.history],
+                model_override=req.model_override,
+                mask_amounts=req.mask_amounts,
+                force_local_reasons=force_local_reasons,
+            )
+        except Exception as exc:
+            mark_span_error(root_span, exc)
+            raise HTTPException(status_code=502, detail=str(exc))
+
+        root_span.set_attribute("company_ai.effective_route", result.effective_route)
+        root_span.set_attribute("company_ai.provider", result.response.provider)
+        root_span.set_attribute("company_ai.model", result.response.model)
+        root_span.set_attribute("company_ai.pii_level", result.scan_result.level)
+        root_span.set_attribute(
+            SpanAttributes.OUTPUT_VALUE,
+            sanitize_for_trace(
+                result.response.text,
+                scan_level=result.scan_result.level,
+                mask_amounts=req.mask_amounts,
+            ),
+        )
+
+        return {
+            "answer": result.response.text,
+            "provider": result.response.provider,
+            "model": result.response.model,
+            "effective_route": result.effective_route,
+            "requested_mode": result.requested_mode,
+            "route_reason": result.route_reason,
+            "scan": {
+                "level": result.scan_result.level,
+                "reasons": result.scan_result.reasons,
+                "total_findings": result.scan_result.total_findings,
+            },
+            "masked_count": len(result.masked_items),
+            "masked_items": result.masked_items,
+            "rag_used": rag_used,
+            "rag_info": rag_info,
+            "metrics": {
+                "input_tokens": result.response.input_tokens,
+                "output_tokens": result.response.output_tokens,
+                "latency_ms": result.response.latency_ms,
+                "cost_rub": result.response.cost_rub,
+            },
+        }
 
 
 @app.post("/api/export")

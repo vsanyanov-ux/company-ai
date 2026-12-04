@@ -22,6 +22,7 @@ import {
   sendChat,
   uploadFiles,
 } from './api';
+import MarkdownRenderer from './components/MarkdownRenderer';
 
 const MODES = [
   {
@@ -315,7 +316,11 @@ export default function App() {
             ) : (
               messages.map((m, i) => (
                 <div key={i} className={`msg ${m.role}`}>
-                  <div>{m.content}</div>
+                  {m.role === 'assistant' ? (
+                    <MarkdownRenderer content={m.content} />
+                  ) : (
+                    <div>{m.content}</div>
+                  )}
                   {m.meta && (
                     <div className="msg-meta">
                       <div>

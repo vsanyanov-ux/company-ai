@@ -13,6 +13,7 @@ import subprocess
 from typing import Any, Dict
 
 from core.config import settings
+from core.observability import get_observability_status
 from core.pii_guard import PIIMaskingContext
 from providers.ollama_provider import OllamaProvider
 
@@ -24,6 +25,7 @@ async def run_diagnostics() -> Dict[str, Any]:
         "gpu": {"ok": False, "info": "Не обнаружена"},
         "routerai": {"ok": bool(settings.routerai_api_key), "url": settings.routerai_api_url, "model": settings.routerai_model},
         "pii_guard": {"ok": False},
+        "phoenix": get_observability_status(),
     }
 
     # 1. Проверка Ollama
